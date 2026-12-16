@@ -52,6 +52,11 @@ pub struct Config {
     pub context_url: String,
     /// Words transcription should spell as given (names).
     pub vocabulary: Vec<String>,
+    /// Calls with people other than the owner: the folder holding `calls.json` (whether saved
+    /// contacts may call in, and what the voice says first) and `calls-in/`, where every such call
+    /// is reported for the owner. None: only the owner is ever answered, and relayed calls are
+    /// summarized to the owner by WhatsApp text.
+    pub outside_dir: Option<PathBuf>,
 }
 
 pub(crate) fn list(raw: &str) -> Vec<String> {
@@ -163,6 +168,9 @@ impl Config {
             send_summary: var("HWV_SEND_SUMMARY", "true") == "true",
             context_url: var("HWV_CONTEXT_URL", "").trim_end_matches('/').to_string(),
             vocabulary: list(&var("HWV_VOCABULARY", "")),
+            outside_dir: Some(var("HWV_OUTSIDE_DIR", ""))
+                .filter(|d| !d.trim().is_empty())
+                .map(PathBuf::from),
         })
     }
 

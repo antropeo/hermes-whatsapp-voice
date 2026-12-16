@@ -23,7 +23,7 @@ use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::types::call::CallAction;
 
-use crate::calls::{Bridge, Signal};
+use crate::calls::{Bridge, CallInfo, Signal};
 use crate::config::{Config, digits};
 
 #[tokio::main]
@@ -128,13 +128,14 @@ impl EventHandler for CallObserver {
         let Event::IncomingCall(call) = &*event else {
             return;
         };
-        let (call_creator, caller_pn) = match &call.action {
+        let (call_id, call_creator, caller_pn) = match &call.action {
             CallAction::Offer {
+                call_id,
                 call_creator,
                 caller_pn,
                 group_jid: None,
                 ..
-            } => (call_creator, caller_pn),
+            } => (call_id, call_creator, caller_pn),
             CallAction::PreAccept { call_id, .. } => {
                 return self.bridge.ring_signals.send(call_id, Signal::Ringing);
             }
@@ -153,14 +154,17 @@ impl EventHandler for CallObserver {
             return;
         }
         let (bridge, call) = (self.bridge.clone(), (**call).clone());
-        let (creator, caller_pn) = (call_creator.clone(), caller_pn.clone());
+        let (call_id, creator, caller_pn) =
+            (call_id.clone(), call_creator.clone(), caller_pn.clone());
         tokio::spawn(async move {
-            // Anyone but the owner is left alone: the bot's other devices can still pick up.
-            if !bridge.is_owner(&call, &creator, caller_pn.as_ref()).await {
-                log::info!("ignoring call from {creator}: not the owner");
-                return;
+            let number = bridge
+                .caller_number(&call, &creator, caller_pn.as_ref())
+                .await;
+            if number.as_deref() == Some(bridge.cfg.owner.as_str()) {
+                return bridge.run_inbound(call, CallInfo::inbound()).await;
             }
-            bridge.run_inbound(call).await;
+            // Anyone else: reported to the owner; a saved contact may get the message-taking voice.
+            bridge.other_caller(call, &call_id, &creator, number).await;
         });
     }
 }

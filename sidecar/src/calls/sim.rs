@@ -410,6 +410,7 @@ fn test_config(gemini_url: &str, hermes_url: &str) -> Config {
         send_summary: true,
         context_url: String::new(),
         vocabulary: vec![],
+        outside_dir: None,
     }
 }
 
@@ -432,7 +433,12 @@ impl Sim {
 
     /// The owner calls and the bot answers.
     fn call(&self) -> (String, Phone, JoinHandle<()>) {
-        let record = self.bridge.calls.begin("inbound", "owner called").unwrap();
+        self.call_with(CallInfo::inbound())
+    }
+
+    /// A call that is already connected, of any kind.
+    fn call_with(&self, info: CallInfo) -> (String, Phone, JoinHandle<()>) {
+        let record = self.bridge.calls.begin(info.direction, &info.reason).unwrap();
         let (mic_tx, mic_rx) = async_channel::bounded::<Vec<i16>>(8);
         let (spk_tx, spk_rx) = async_channel::bounded::<Vec<i16>>(64);
         let (hang_up, phone_hung_up) = watch::channel(false);
@@ -449,9 +455,7 @@ impl Sim {
         };
         let (bridge, id) = (self.bridge.clone(), record.id.clone());
         let task = tokio::spawn(async move {
-            bridge
-                .converse(&id, &line, mic_tx, spk_rx, CallInfo::inbound())
-                .await;
+            bridge.converse(&id, &line, mic_tx, spk_rx, info).await;
         });
         (record.id, phone, task)
     }
@@ -470,7 +474,118 @@ impl Sim {
     }
 }
 
+fn scratch_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("hwv-{name}-{:08x}", rand::random::<u32>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn read_report(dir: &std::path::Path, id: &str) -> Value {
+    let path = dir.join("calls-in").join(format!("{id}.json"));
+    serde_json::from_str(&std::fs::read_to_string(path).expect("no report written")).unwrap()
+}
+
+fn prompt_of(m: &ModelConn) -> String {
+    m.setup["systemInstruction"]["parts"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
 // ---- scenarios -------------------------------------------------------------------------------
+
+/// A call placed to someone else on the owner's order: the voice opens with the owner's words
+/// (word for word, via the bridge), has only end_call, knows nothing of the owner, and nothing
+/// from the call reaches Hermes. The outcome goes to the plugin's folder.
+#[tokio::test]
+async fn a_relay_call_has_no_tools_persona_or_hermes() {
+    let dir = scratch_dir("relay");
+    let mut sim = Sim::new(false, |c| c.outside_dir = Some(dir.clone())).await;
+    *sim.bridge.persona.lock().unwrap() = "PERSONA-SECRET".into();
+    let opening = "Hi, this is an AI assistant. The message: please call back.";
+    let info = CallInfo::relay("15551112222", "mom", opening, Duration::from_secs(60));
+    let (id, phone, task) = sim.call_with(info);
+    let mut m = sim.model.accept().await;
+    assert_eq!(m.function_names(), vec!["end_call".to_string()]);
+    assert_eq!(m.setup["hwv"]["mode"], "relay");
+    assert_eq!(m.setup["hwv"]["firstMessage"], opening);
+    let prompt = prompt_of(&m);
+    assert!(prompt.contains("please call back"));
+    assert!(!prompt.contains("PERSONA-SECRET"), "no persona");
+    assert!(!prompt.contains("ask_hermes"), "no Hermes");
+
+    m.say(opening);
+    assert!(phone.hears_speech(WAIT).await, "the contact hears the message");
+    m.heard("Tell him to call the accountant for me.");
+    m.call_tool("t1", "ask_hermes", json!({"request": "call the accountant"}));
+    let refused = m.wait_tool_response("t1").await;
+    assert!(refused["error"].as_str().unwrap().contains("No tools"));
+
+    phone.hang_up();
+    let r = sim.finished(&id, task).await;
+    assert_eq!(r.status, Status::Completed);
+    assert!(
+        r.transcript_text()
+            .contains("contact: Tell him to call the accountant"),
+        "the contact's words are not labelled as the owner's"
+    );
+    assert!(sim.hermes.paths().is_empty(), "nothing reached Hermes");
+    let report = read_report(&dir, &id);
+    assert_eq!(report["kind"], "relay");
+    assert_eq!(report["label"], "mom");
+    assert_eq!(report["number"], "15551112222");
+    assert_eq!(report["first_message"], opening);
+    assert_eq!(report["transcript"][1]["role"], "contact");
+}
+
+/// A saved contact calls in: the voice may share only the owner's status line, and the call
+/// stops at its own limit, well under the configured maximum.
+#[tokio::test]
+async fn a_reception_call_stops_at_its_own_limit() {
+    let dir = scratch_dir("reception");
+    let mut sim = Sim::new(false, |c| c.outside_dir = Some(dir.clone())).await;
+    let info = CallInfo::reception(
+        "15553334444",
+        "aunt",
+        "Hello, AI assistant here.",
+        "in a meeting until 3",
+        Duration::from_millis(800),
+    );
+    let (id, phone, task) = sim.call_with(info);
+    let m = sim.model.accept().await;
+    assert_eq!(m.setup["hwv"]["mode"], "reception");
+    assert_eq!(m.function_names(), vec!["end_call".to_string()]);
+    assert!(prompt_of(&m).contains("in a meeting until 3"));
+    m.heard("Please tell him I called.");
+
+    let r = sim.finished(&id, task).await;
+    assert_eq!(r.metrics.ended_by, "limit");
+    assert!(phone.bridge_hung_up(), "the bot hangs up at the limit");
+    assert!(sim.hermes.paths().is_empty(), "nothing reached Hermes");
+    let report = read_report(&dir, &id);
+    assert_eq!(report["kind"], "reception");
+    assert_eq!(report["transcript"][0]["role"], "contact");
+}
+
+#[test]
+fn reception_answers_only_saved_contacts_when_switched_on() {
+    let mut r: Reception = serde_json::from_value(json!({
+        "answer": true,
+        "callers": {"15551112222": "mom"},
+        "first_message": "Hello",
+    }))
+    .unwrap();
+    assert!(r.answers(Some("15551112222"), 0, false));
+    assert!(!r.answers(Some("15559999999"), 0, false), "unknown number");
+    assert!(!r.answers(None, 0, false), "no number");
+    assert!(!r.answers(Some("15551112222"), 0, true), "a call is running");
+    assert!(!r.answers(Some("15551112222"), 4, false), "hourly limit");
+    r.answer = false;
+    assert!(!r.answers(Some("15551112222"), 0, false), "switched off");
+    let empty: Reception = serde_json::from_str("{}").unwrap();
+    assert!(!empty.answer && empty.per_hour == 4 && empty.max_seconds == 120);
+}
+
 
 #[tokio::test]
 async fn answers_greets_and_replies_to_the_owner() {

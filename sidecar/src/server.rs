@@ -1,6 +1,7 @@
 //! Loopback HTTP API used by the Hermes plugin.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -10,7 +11,8 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::calls::Bridge;
+use crate::calls::{Bridge, CallInfo};
+use crate::config::digits;
 
 type ApiResult = Result<Response, (StatusCode, Json<serde_json::Value>)>;
 
@@ -41,15 +43,60 @@ async fn health(State(bridge): State<Arc<Bridge>>, headers: HeaderMap) -> ApiRes
         "logged_in": bridge.client.as_ref().is_some_and(|c| c.is_logged_in()),
         "active_call": bridge.calls.active(),
         "hermes_connected": !bridge.cfg.hermes_api_key.is_empty(),
+        "relay": true,
+        "outside": bridge.cfg.outside_dir.is_some(),
     }))
     .into_response())
 }
 
 #[derive(Deserialize)]
 struct StartCall {
+    #[serde(default)]
     reason: String,
     #[serde(default)]
     details: String,
+    /// Another number to call (relay): the call opens with `opening`, word for word, and the
+    /// voice has no tools. Without it the call goes to the owner.
+    #[serde(default)]
+    callee: Option<String>,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    opening: String,
+    #[serde(default)]
+    max_seconds: Option<u64>,
+}
+
+const MAX_OPENING_CHARS: usize = 1500;
+
+fn call_info(body: StartCall) -> Result<CallInfo, (StatusCode, Json<serde_json::Value>)> {
+    let Some(callee) = body.callee else {
+        let reason = body.reason.trim().to_string();
+        if reason.is_empty() {
+            return Err(error(StatusCode::BAD_REQUEST, "reason is required"));
+        }
+        return Ok(CallInfo::outbound(reason, body.details.trim().to_string()));
+    };
+    let number = digits(&callee);
+    if number.len() < 7 {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "callee must be a full international phone number",
+        ));
+    }
+    let opening = body.opening.trim();
+    if opening.is_empty() || opening.chars().count() > MAX_OPENING_CHARS {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            format!("opening is required, at most {MAX_OPENING_CHARS} characters"),
+        ));
+    }
+    let label = match body.label.trim() {
+        "" => "contact",
+        l => l,
+    };
+    let max = Duration::from_secs(body.max_seconds.unwrap_or(120).clamp(15, 600));
+    Ok(CallInfo::relay(&number, label, opening, max))
 }
 
 async fn start_call(
@@ -58,10 +105,7 @@ async fn start_call(
     Json(body): Json<StartCall>,
 ) -> ApiResult {
     authorize(&bridge, &headers)?;
-    let reason = body.reason.trim().to_string();
-    if reason.is_empty() {
-        return Err(error(StatusCode::BAD_REQUEST, "reason is required"));
-    }
+    let info = call_info(body)?;
     if !bridge.client.as_ref().is_some_and(|c| c.is_logged_in()) {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -69,13 +113,9 @@ async fn start_call(
         ));
     }
     let record = bridge
-        .begin_outbound(&reason)
+        .begin_outbound(&info)
         .map_err(|e| error(StatusCode::CONFLICT, e.to_string()))?;
-    tokio::spawn(bridge.clone().run_outbound(
-        record.id.clone(),
-        reason,
-        body.details.trim().to_string(),
-    ));
+    tokio::spawn(bridge.clone().run_outbound(record.id.clone(), info));
     Ok((StatusCode::ACCEPTED, Json(record)).into_response())
 }
 
@@ -137,4 +177,25 @@ pub async fn serve(bridge: Arc<Bridge>) -> anyhow::Result<()> {
     log::info!("API listening on http://{addr}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(v: serde_json::Value) -> StartCall {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn a_callee_needs_a_full_number_and_the_opening() {
+        let relay = json!({"callee": "+1 555 111 2222", "opening": "Hi", "label": "mom"});
+        assert!(call_info(body(relay)).is_ok());
+        assert!(call_info(body(json!({"callee": "+1 555 111 2222"}))).is_err());
+        assert!(call_info(body(json!({"callee": "123", "opening": "Hi"}))).is_err());
+        let long = "a".repeat(MAX_OPENING_CHARS + 1);
+        assert!(call_info(body(json!({"callee": "15551112222", "opening": long}))).is_err());
+        assert!(call_info(body(json!({"reason": "test call"}))).is_ok());
+        assert!(call_info(body(json!({}))).is_err(), "owner calls still need a reason");
+    }
 }
