@@ -196,6 +196,9 @@ mod tests {
         let long = "a".repeat(MAX_OPENING_CHARS + 1);
         assert!(call_info(body(json!({"callee": "15551112222", "opening": long}))).is_err());
         assert!(call_info(body(json!({"reason": "test call"}))).is_ok());
-        assert!(call_info(body(json!({}))).is_err(), "owner calls still need a reason");
+        assert!(
+            call_info(body(json!({}))).is_err(),
+            "owner calls still need a reason"
+        );
     }
 }

@@ -832,18 +832,19 @@ impl Bridge {
         {
             Ok(h) => h,
             Err(e) => {
-                self.calls.finish(
-                    &record.id,
-                    Status::Failed,
-                    format!("could not answer: {e}"),
-                );
+                self.calls
+                    .finish(&record.id, Status::Failed, format!("could not answer: {e}"));
                 return self.report(&record.id, &info).await;
             }
         };
         log::info!(
             "call {}: answered {} (whatsapp call {})",
             record.id,
-            if info.party.is_owner() { "owner" } else { "a contact" },
+            if info.party.is_owner() {
+                "owner"
+            } else {
+                "a contact"
+            },
             handle.call_id()
         );
         self.converse(&record.id, &handle, mic_tx, spk_rx, info)
@@ -1160,12 +1161,17 @@ impl Bridge {
         let mut ending = Ending::new(self.cfg.silence_timeout, self.cfg.hangup_grace);
         let mut pacing = Pacing::new(self.cfg.max_silent_tools);
         let mut timeline = Timeline::new(connecting);
-        let mut recorder = self.cfg.recordings.as_ref().filter(|_| !other).and_then(|dir| {
-            std::fs::create_dir_all(dir)
-                .and_then(|_| WavWriter::create(&dir.join(format!("{id}.wav")), 16_000))
-                .map_err(|e| log::warn!("call {id}: cannot record the owner's audio: {e}"))
-                .ok()
-        });
+        let mut recorder = self
+            .cfg
+            .recordings
+            .as_ref()
+            .filter(|_| !other)
+            .and_then(|dir| {
+                std::fs::create_dir_all(dir)
+                    .and_then(|_| WavWriter::create(&dir.join(format!("{id}.wav")), 16_000))
+                    .map_err(|e| log::warn!("call {id}: cannot record the owner's audio: {e}"))
+                    .ok()
+            });
         // Texts the owner sends during a core-session call come here instead of the text agent.
         let (text_tx, mut text_rx) = mpsc::unbounded_channel::<String>();
         if core.is_some() {

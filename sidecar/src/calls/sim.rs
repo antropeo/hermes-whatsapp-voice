@@ -438,7 +438,11 @@ impl Sim {
 
     /// A call that is already connected, of any kind.
     fn call_with(&self, info: CallInfo) -> (String, Phone, JoinHandle<()>) {
-        let record = self.bridge.calls.begin(info.direction, &info.reason).unwrap();
+        let record = self
+            .bridge
+            .calls
+            .begin(info.direction, &info.reason)
+            .unwrap();
         let (mic_tx, mic_rx) = async_channel::bounded::<Vec<i16>>(8);
         let (spk_tx, spk_rx) = async_channel::bounded::<Vec<i16>>(64);
         let (hang_up, phone_hung_up) = watch::channel(false);
@@ -515,9 +519,16 @@ async fn a_relay_call_has_no_tools_persona_or_hermes() {
     assert!(!prompt.contains("ask_hermes"), "no Hermes");
 
     m.say(opening);
-    assert!(phone.hears_speech(WAIT).await, "the contact hears the message");
+    assert!(
+        phone.hears_speech(WAIT).await,
+        "the contact hears the message"
+    );
     m.heard("Tell him to call the accountant for me.");
-    m.call_tool("t1", "ask_hermes", json!({"request": "call the accountant"}));
+    m.call_tool(
+        "t1",
+        "ask_hermes",
+        json!({"request": "call the accountant"}),
+    );
     let refused = m.wait_tool_response("t1").await;
     assert!(refused["error"].as_str().unwrap().contains("No tools"));
 
@@ -578,14 +589,16 @@ fn reception_answers_only_saved_contacts_when_switched_on() {
     assert!(r.answers(Some("15551112222"), 0, false));
     assert!(!r.answers(Some("15559999999"), 0, false), "unknown number");
     assert!(!r.answers(None, 0, false), "no number");
-    assert!(!r.answers(Some("15551112222"), 0, true), "a call is running");
+    assert!(
+        !r.answers(Some("15551112222"), 0, true),
+        "a call is running"
+    );
     assert!(!r.answers(Some("15551112222"), 4, false), "hourly limit");
     r.answer = false;
     assert!(!r.answers(Some("15551112222"), 0, false), "switched off");
     let empty: Reception = serde_json::from_str("{}").unwrap();
     assert!(!empty.answer && empty.per_hour == 4 && empty.max_seconds == 120);
 }
-
 
 #[tokio::test]
 async fn answers_greets_and_replies_to_the_owner() {
